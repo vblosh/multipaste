@@ -188,6 +188,44 @@ int main()
     capture();
     assert(history.front()->format == CF_UNICODETEXT && history.front()->label == text);
     clearPayloads();
+
+    // Newline normalization, surrogate-pair boundary truncation, and full multi-line Unicode preview.
+    assert(normalizeNewlines(L"a\nb\r\nc\rd") == L"a\r\nb\r\nc\r\nd");
+    assert(normalizeNewlines(L"abcdef", 4) == L"abcd");
+    const std::wstring emojiBoundary = L"abc\U0001F600xyz";
+    assert(normalizeNewlines(emojiBoundary, 0).empty());
+    assert(normalizeNewlines(emojiBoundary, 4) == L"abc");
+    assert(normalizeNewlines(emojiBoundary, 5) == L"abc\U0001F600");
+    const std::wstring longCyrillic =
+        L"Изучи репозиторий и папку docs/.\n"
+        L"Знания, которых не видно в коде, но которые нужны для работы: "
+        L"архитектурные подходы, дизайн-токены и правила вёрстки,\n"
+        L"продуктовые принципы, правила безопасности, соглашения по коду.\r\n"
+        L"Ничего не создавай, пока я не соглашусь.";
+    assert(longCyrillic.front() == L'\u0418');
+    copyPayload(CF_UNICODETEXT, longCyrillic.c_str(),
+                (longCyrillic.size() + 1) * sizeof(wchar_t));
+    assert(history.front()->label == longCyrillic);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"MultiPasteTestWindow";
+    RegisterClassW(&wc);
+    window = CreateWindowExW(0, wc.lpszClassName, L"MultiPasteTest", WS_OVERLAPPEDWINDOW, 0, 0,
+                             480, 380, nullptr, nullptr, wc.hInstance, nullptr);
+    assert(window && searchBox && listBox && previewBox);
+    assert(SendMessageW(searchBox, WM_GETFONT, 0, 0) != 0);
+    assert(SendMessageW(listBox, WM_GETFONT, 0, 0) != 0);
+    assert(SendMessageW(previewBox, WM_GETFONT, 0, 0) != 0);
+    refresh();
+    assert(SendMessageW(listBox, LB_GETTEXTLEN, 0, 0) == 160);
+    wchar_t previewText[1024]{};
+    GetWindowTextW(previewBox, previewText, ARRAYSIZE(previewText));
+    assert(std::wstring(previewText) == normalizeNewlines(longCyrillic));
+    DestroyWindow(window);
+    clearPayloads();
+
     std::cout << "Capture, image round-trip payload, deduplication, snapshots, retries, limits, "
-                 "and format fallbacks passed\n";
+                 "format fallbacks, and Unicode preview passed\n";
 }

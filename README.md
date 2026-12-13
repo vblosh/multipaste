@@ -49,7 +49,7 @@ Executable: `build/MultiPaste.exe`. The C/C++ runtime is linked statically. Exit
 From the same developer shell, after building:
 
 ```powershell
-cl /nologo /EHsc /std:c++17 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib
+cl /nologo /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib gdi32.lib
 build\history_tests.exe
 ```
 

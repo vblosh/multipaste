@@ -7,7 +7,10 @@
 #include <vector>
 
 constexpr UINT Tray = WM_APP + 1;
-HWND window, searchBox, listBox, previous;
+HWND window, searchBox, listBox, previewBox, previous;
+HFONT uiFont = nullptr;
+bool ownsUiFont = false;
+int searchHeight = 26;
 struct Entry
 {
     UINT format = CF_UNICODETEXT;
@@ -99,6 +102,58 @@ void imageDimensions(Entry &entry)
 
 NOTIFYICONDATAW tray{};
 bool pendingPaste = false;
+std::wstring normalizeNewlines(const std::wstring &text, size_t maxChars = 16384)
+{
+    std::wstring out;
+    size_t limit = std::min(text.size(), maxChars);
+    if (limit > 0 && limit < text.size() && text[limit - 1] >= 0xD800 &&
+        text[limit - 1] <= 0xDBFF && text[limit] >= 0xDC00 && text[limit] <= 0xDFFF)
+        --limit;
+    out.reserve(limit);
+    for (size_t i = 0; i < limit; ++i)
+    {
+        wchar_t c = text[i];
+        if (c == L'\r')
+        {
+            out += L"\r\n";
+            if (i + 1 < limit && text[i + 1] == L'\n')
+                ++i;
+        }
+        else if (c == L'\n')
+        {
+            out += L"\r\n";
+        }
+        else
+        {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+void updatePreview()
+{
+    if (!previewBox)
+        return;
+    LRESULT n = SendMessageW(listBox, LB_GETCURSEL, 0, 0);
+    if (n < 0 || static_cast<size_t>(n) >= visible.size())
+    {
+        SetWindowTextW(previewBox, L"");
+        return;
+    }
+    SetWindowTextW(previewBox, normalizeNewlines(visible[n]->label).c_str());
+}
+void layoutControls(int clientW, int clientH)
+{
+    const int pad = 8;
+    const int gap = 8;
+    const int width = std::max(0, clientW - pad * 2);
+    const int availH = std::max(0, clientH - pad * 2 - searchHeight - gap * 2);
+    const int listH = std::max(60, availH * 55 / 100);
+    const int previewH = std::max(0, availH - listH);
+    MoveWindow(searchBox, pad, pad, width, searchHeight, TRUE);
+    MoveWindow(listBox, pad, pad + searchHeight + gap, width, listH, TRUE);
+    MoveWindow(previewBox, pad, pad + searchHeight + gap + listH + gap, width, previewH, TRUE);
+}
 void refresh()
 {
     wchar_t query[1024]{};
@@ -119,6 +174,7 @@ void refresh()
     }
     if (!visible.empty())
         SendMessageW(listBox, LB_SETCURSEL, 0, 0);
+    updatePreview();
 }
 void capture()
 {
@@ -215,7 +271,7 @@ void show()
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
     r = mi.rcWork;
-    int w = 400, h = 300;
+    int w = 480, h = 380;
     SetWindowPos(window, HWND_TOPMOST, std::clamp(p.x, r.left, std::max(r.left, r.right - w)),
                  std::clamp(p.y, r.top, std::max(r.top, r.bottom - h)), w, h, SWP_SHOWWINDOW);
     SetWindowTextW(searchBox, L"");
@@ -266,20 +322,48 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m)
     {
     case WM_CREATE:
+    {
+        NONCLIENTMETRICSW ncm{sizeof(ncm)};
+        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+        {
+            uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
+            ownsUiFont = uiFont != nullptr;
+        }
+        if (!uiFont)
+            uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HDC hdc = GetDC(h);
+        if (hdc)
+        {
+            HGDIOBJ old = SelectObject(hdc, uiFont);
+            TEXTMETRICW tm{};
+            if (GetTextMetricsW(hdc, &tm))
+                searchHeight = std::max(26, static_cast<int>(tm.tmHeight) + 10);
+            SelectObject(hdc, old);
+            ReleaseDC(h, hdc);
+        }
         searchBox =
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                            8, 8, 368, 26, h, (HMENU)1, nullptr, nullptr);
+                            8, 8, 448, searchHeight, h, (HMENU)1, nullptr, nullptr);
         listBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 8, 42, 368, 210,
-                                  h, (HMENU)2, nullptr, nullptr);
+                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 8,
+                                  16 + searchHeight, 448, 180, h, (HMENU)2, nullptr, nullptr);
+        previewBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
+                                         ES_READONLY | ES_AUTOVSCROLL,
+                                     8, 204 + searchHeight, 448, 120, h, (HMENU)3, nullptr, nullptr);
+        for (HWND ctrl : {searchBox, listBox, previewBox})
+            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+        SendMessageW(previewBox, EM_SETLIMITTEXT, 0, 0);
         break;
+    }
     case WM_SIZE:
-        MoveWindow(searchBox, 8, 8, LOWORD(l) - 16, 26, TRUE);
-        MoveWindow(listBox, 8, 42, LOWORD(l) - 16, HIWORD(l) - 50, TRUE);
+        layoutControls(LOWORD(l), HIWORD(l));
         break;
     case WM_COMMAND:
         if (LOWORD(w) == 1 && HIWORD(w) == EN_CHANGE)
             refresh();
+        if (LOWORD(w) == 2 && HIWORD(w) == LBN_SELCHANGE)
+            updatePreview();
         if (LOWORD(w) == 2 && HIWORD(w) == LBN_DBLCLK)
             paste();
         break;
@@ -350,6 +434,12 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         ShowWindow(h, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        if (ownsUiFont && uiFont)
+        {
+            DeleteObject(uiFont);
+            uiFont = nullptr;
+            ownsUiFont = false;
+        }
         Shell_NotifyIconW(NIM_DELETE, &tray);
         RemoveClipboardFormatListener(h);
         UnregisterHotKey(h, 1);
@@ -376,7 +466,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
     window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"MultiPaste",
-                             WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME, 0, 0, 400, 300, nullptr,
+                             WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME, 0, 0, 480, 380, nullptr,
                              nullptr, instance, nullptr);
     tray.cbSize = sizeof(tray);
     tray.hWnd = window;
@@ -410,8 +500,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 int n = (int)SendMessageW(listBox, LB_GETCURSEL, 0, 0);
                 n += msg.wParam == VK_DOWN ? 1 : -1;
                 if (!visible.empty())
+                {
                     SendMessageW(listBox, LB_SETCURSEL, std::clamp(n, 0, (int)visible.size() - 1),
                                  0);
+                    updatePreview();
+                }
                 continue;
             }
         }
