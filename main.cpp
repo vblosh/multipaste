@@ -1,16 +1,61 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <wincodec.h>
 #include <deque>
 #include <string>
 #include <algorithm>
 #include <memory>
 #include <vector>
+#include <cstdint>
+#include <cstring>
 
 constexpr UINT Tray = WM_APP + 1;
-HWND window, searchBox, listBox, previewBox, previous;
+HWND window, searchBox, listBox, previewBox, imagePreview, previous;
 HFONT uiFont = nullptr;
 bool ownsUiFont = false;
 int searchHeight = 26;
+
+template <typename T> class ComPtr
+{
+    T *ptr_ = nullptr;
+
+  public:
+    ComPtr() = default;
+    ~ComPtr() { Reset(); }
+    ComPtr(const ComPtr &) = delete;
+    ComPtr &operator=(const ComPtr &) = delete;
+    ComPtr(ComPtr &&other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+    ComPtr &operator=(ComPtr &&other) noexcept
+    {
+        if (this != &other)
+        {
+            Reset();
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
+    void Reset()
+    {
+        if (ptr_)
+        {
+            ptr_->Release();
+            ptr_ = nullptr;
+        }
+    }
+    T *Get() const { return ptr_; }
+    T **GetAddressOf()
+    {
+        Reset();
+        return &ptr_;
+    }
+    T *operator->() const { return ptr_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+};
+
+ComPtr<IWICImagingFactory> wicFactory;
+bool comInitialized = false;
 struct Entry
 {
     UINT format = CF_UNICODETEXT;
@@ -20,6 +65,12 @@ struct Entry
     unsigned width = 0, height = 0;
 };
 using Item = std::shared_ptr<const Entry>;
+Item previewItem;
+ComPtr<IWICBitmap> previewBitmap;
+unsigned previewImgW = 0, previewImgH = 0;
+bool previewHasAlpha = false, previewFailed = false;
+HBITMAP scaledBitmap = nullptr;
+int scaledW = 0, scaledH = 0;
 std::deque<Item> history;
 // Shared immutable snapshots remain valid when live history changes.
 std::deque<Item> visible;
@@ -102,6 +153,677 @@ void imageDimensions(Entry &entry)
 
 NOTIFYICONDATAW tray{};
 bool pendingPaste = false;
+constexpr uint64_t MaxPreviewPixels = 64ULL * 1024 * 1024;
+constexpr unsigned MaxPreviewDimension = 16384;
+
+IWICImagingFactory *ensureWicFactory()
+{
+    if (wicFactory)
+        return wicFactory.Get();
+    if (!comInitialized)
+    {
+        const HRESULT initHr =
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (initHr == S_OK || initHr == S_FALSE)
+            comInitialized = true;
+        else if (initHr != RPC_E_CHANGED_MODE)
+            return nullptr;
+    }
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(wicFactory.GetAddressOf()))))
+    {
+        wicFactory.Reset();
+        return nullptr;
+    }
+    return wicFactory.Get();
+}
+
+void clearScaledBitmap()
+{
+    if (scaledBitmap)
+    {
+        DeleteObject(scaledBitmap);
+        scaledBitmap = nullptr;
+    }
+    scaledW = 0;
+    scaledH = 0;
+}
+
+void clearImagePreview()
+{
+    previewItem.reset();
+    previewBitmap.Reset();
+    previewImgW = 0;
+    previewImgH = 0;
+    previewHasAlpha = false;
+    previewFailed = false;
+    clearScaledBitmap();
+}
+
+void shutdownCom()
+{
+    clearImagePreview();
+    wicFactory.Reset();
+    if (comInitialized)
+    {
+        CoUninitialize();
+        comInitialized = false;
+    }
+}
+
+RECT fitImageRect(int paneW, int paneH, unsigned imgW, unsigned imgH, int pad)
+{
+    RECT empty{};
+    if (paneW <= 0 || paneH <= 0 || imgW == 0 || imgH == 0)
+        return empty;
+    pad = std::max(0, pad);
+    const int availW = paneW - pad * 2;
+    const int availH = paneH - pad * 2;
+    if (availW <= 0 || availH <= 0)
+        return empty;
+    const double scaleX = static_cast<double>(availW) / static_cast<double>(imgW);
+    const double scaleY = static_cast<double>(availH) / static_cast<double>(imgH);
+    const double scale = std::min(1.0, std::min(scaleX, scaleY));
+    const int destW = std::max(1, static_cast<int>(static_cast<double>(imgW) * scale + 0.5));
+    const int destH = std::max(1, static_cast<int>(static_cast<double>(imgH) * scale + 0.5));
+    const int left = (paneW - destW) / 2;
+    const int top = (paneH - destH) / 2;
+    return RECT{left, top, left + destW, top + destH};
+}
+
+BYTE extractChannel8(DWORD pixel, DWORD mask)
+{
+    if (mask == 0xFF000000u)
+        return static_cast<BYTE>((pixel >> 24) & 0xFFu);
+    if (mask == 0)
+        return 255;
+    unsigned shift = 0;
+    DWORD shifted = mask;
+    while ((shifted & 1u) == 0)
+    {
+        ++shift;
+        shifted >>= 1;
+    }
+    unsigned bits = 0;
+    DWORD countMask = shifted;
+    while (countMask & 1u)
+    {
+        ++bits;
+        countMask >>= 1;
+    }
+    if (bits == 0)
+        return 255;
+    const DWORD maxVal = (bits >= 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    const DWORD val = ((pixel & mask) >> shift) & maxVal;
+    if (bits == 8)
+        return static_cast<BYTE>(val);
+    if (bits > 8)
+        return static_cast<BYTE>(val >> (bits - 8));
+    return static_cast<BYTE>((val * 255u + maxVal / 2u) / maxVal);
+}
+
+bool decodePngToWic(const std::vector<BYTE> &data, ComPtr<IWICBitmap> &outBitmap, unsigned &outW,
+                    unsigned &outH, bool &outHasAlpha)
+{
+    outBitmap.Reset();
+    outW = 0;
+    outH = 0;
+    outHasAlpha = false;
+    if (data.empty() || data.size() > MAXDWORD)
+        return false;
+    IWICImagingFactory *factory = ensureWicFactory();
+    if (!factory)
+        return false;
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(stream.GetAddressOf())))
+        return false;
+    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE *>(data.data()),
+                                            static_cast<DWORD>(data.size()))))
+        return false;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                WICDecodeMetadataCacheOnDemand,
+                                                decoder.GetAddressOf())))
+        return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, frame.GetAddressOf())))
+        return false;
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > MaxPreviewDimension ||
+        h > MaxPreviewDimension || uint64_t(w) * h > MaxPreviewPixels)
+        return false;
+    ComPtr<IWICBitmapSource> converted;
+    if (FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, frame.Get(),
+                                      converted.GetAddressOf())))
+        return false;
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromSource(converted.Get(), WICBitmapCacheOnLoad,
+                                               bitmap.GetAddressOf())))
+        return false;
+    ComPtr<IWICBitmapLock> lock;
+    WICRect rect{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
+    if (SUCCEEDED(bitmap->Lock(&rect, WICBitmapLockRead, lock.GetAddressOf())))
+    {
+        UINT bufSize = 0, stride = 0;
+        BYTE *ptr = nullptr;
+        if (SUCCEEDED(lock->GetStride(&stride)) &&
+            SUCCEEDED(lock->GetDataPointer(&bufSize, &ptr)) && ptr)
+        {
+            for (UINT y = 0; y < h && !outHasAlpha; ++y)
+            {
+                const BYTE *row = ptr + static_cast<size_t>(y) * stride;
+                for (UINT x = 0; x < w; ++x)
+                {
+                    if (row[x * 4 + 3] < 255)
+                    {
+                        outHasAlpha = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    outW = w;
+    outH = h;
+    outBitmap = std::move(bitmap);
+    return true;
+}
+
+struct DibInfo
+{
+    unsigned width = 0, height = 0;
+    WORD bitCount = 0;
+    DWORD compression = BI_RGB;
+    DWORD alphaMask = 0;
+    bool hasAlphaMask = false;
+    bool topDown = false;
+    size_t pixelOffset = 0;
+};
+
+bool parseDibInfo(const std::vector<BYTE> &data, DibInfo &info)
+{
+    if (data.size() < sizeof(DWORD))
+        return false;
+    DWORD headerSize = 0;
+    memcpy(&headerSize, data.data(), sizeof(headerSize));
+    if (headerSize > data.size())
+        return false;
+
+    uint64_t maskBytes = 0;
+    uint64_t paletteBytes = 0;
+    DWORD imageSize = 0;
+    if (headerSize == sizeof(BITMAPCOREHEADER))
+    {
+        BITMAPCOREHEADER core{};
+        memcpy(&core, data.data(), sizeof(core));
+        if (core.bcPlanes != 1 || core.bcWidth == 0 || core.bcHeight == 0 ||
+            core.bcWidth > MaxPreviewDimension || core.bcHeight > MaxPreviewDimension)
+            return false;
+        if (core.bcBitCount != 1 && core.bcBitCount != 4 && core.bcBitCount != 8 &&
+            core.bcBitCount != 24)
+            return false;
+        info.width = core.bcWidth;
+        info.height = core.bcHeight;
+        info.bitCount = core.bcBitCount;
+        info.compression = BI_RGB;
+        info.topDown = false;
+        const uint64_t paletteEntries = (core.bcBitCount <= 8) ? (1ULL << core.bcBitCount) : 0ULL;
+        paletteBytes = paletteEntries * sizeof(RGBTRIPLE);
+    }
+    else if (headerSize >= sizeof(BITMAPINFOHEADER))
+    {
+        BITMAPINFOHEADER bih{};
+        memcpy(&bih, data.data(), sizeof(bih));
+        if (bih.biPlanes != 1 || bih.biWidth <= 0 ||
+            static_cast<unsigned>(bih.biWidth) > MaxPreviewDimension || bih.biHeight == 0 ||
+            bih.biHeight == LONG_MIN)
+            return false;
+        const unsigned absHeight =
+            static_cast<unsigned>(bih.biHeight < 0 ? -bih.biHeight : bih.biHeight);
+        if (absHeight == 0 || absHeight > MaxPreviewDimension)
+            return false;
+        info.width = static_cast<unsigned>(bih.biWidth);
+        info.height = absHeight;
+        info.bitCount = bih.biBitCount;
+        info.compression = bih.biCompression;
+        info.topDown = (bih.biHeight < 0);
+        imageSize = bih.biSizeImage;
+
+        if (info.compression == BI_RGB)
+        {
+            if (info.bitCount != 1 && info.bitCount != 4 && info.bitCount != 8 &&
+                info.bitCount != 16 && info.bitCount != 24 && info.bitCount != 32)
+                return false;
+        }
+        else if (info.compression == BI_BITFIELDS)
+        {
+            if (info.bitCount != 16 && info.bitCount != 32)
+                return false;
+            if (headerSize == sizeof(BITMAPINFOHEADER))
+            {
+                maskBytes = 3ULL * sizeof(DWORD);
+            }
+            else if (headerSize >= sizeof(BITMAPV4HEADER))
+            {
+                BITMAPV4HEADER v4{};
+                memcpy(&v4, data.data(), sizeof(v4));
+                info.alphaMask = (info.bitCount == 16) ? (v4.bV4AlphaMask & 0xFFFFu) : v4.bV4AlphaMask;
+                if (info.alphaMask != 0)
+                {
+                    DWORD shifted = info.alphaMask;
+                    while ((shifted & 1u) == 0)
+                        shifted >>= 1;
+                    if ((shifted & (shifted + 1u)) != 0)
+                        return false;
+                    info.hasAlphaMask = true;
+                }
+            }
+        }
+        else if (info.compression == BI_RLE8)
+        {
+            if (info.bitCount != 8 || info.topDown)
+                return false;
+        }
+        else if (info.compression == BI_RLE4)
+        {
+            if (info.bitCount != 4 || info.topDown)
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        uint64_t paletteEntries = 0;
+        if (bih.biClrUsed == 0)
+            paletteEntries = (info.bitCount <= 8) ? (1ULL << info.bitCount) : 0ULL;
+        else if (info.bitCount <= 8)
+            paletteEntries = std::min<uint64_t>(bih.biClrUsed, 256ULL);
+        else
+            paletteEntries = bih.biClrUsed;
+        paletteBytes = paletteEntries * sizeof(RGBQUAD);
+    }
+    else
+    {
+        return false;
+    }
+
+    if (uint64_t(info.width) * info.height > MaxPreviewPixels)
+        return false;
+
+    uint64_t offset64 = headerSize;
+    if (maskBytes > data.size() - offset64)
+        return false;
+    offset64 += maskBytes;
+    if (paletteBytes > data.size() - offset64)
+        return false;
+    offset64 += paletteBytes;
+    if (offset64 >= data.size())
+        return false;
+
+    const uint64_t remaining = data.size() - offset64;
+    if (info.compression == BI_RLE8 || info.compression == BI_RLE4)
+    {
+        if (imageSize == 0 || imageSize > remaining)
+            return false;
+    }
+    else
+    {
+        const uint64_t stride = ((uint64_t(info.width) * info.bitCount + 31ULL) / 32ULL) * 4ULL;
+        const uint64_t required = stride * info.height;
+        if (required > remaining)
+            return false;
+    }
+    info.pixelOffset = static_cast<size_t>(offset64);
+    return true;
+}
+
+bool decodeDibToWic(const std::vector<BYTE> &data, ComPtr<IWICBitmap> &outBitmap, unsigned &outW,
+                    unsigned &outH, bool &outHasAlpha)
+{
+    outBitmap.Reset();
+    outW = 0;
+    outH = 0;
+    outHasAlpha = false;
+    DibInfo info{};
+    if (!parseDibInfo(data, info))
+        return false;
+    IWICImagingFactory *factory = ensureWicFactory();
+    if (!factory)
+        return false;
+
+    HDC screenDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc)
+    {
+        if (screenDc)
+            ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(info.width);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(info.height);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *rawBits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &rawBits, nullptr, 0);
+    if (!dib || !rawBits)
+    {
+        if (dib)
+            DeleteObject(dib);
+        DeleteDC(memDc);
+        if (screenDc)
+            ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    HGDIOBJ oldBmp = SelectObject(memDc, dib);
+    SetStretchBltMode(memDc, COLORONCOLOR);
+    const int drawn = StretchDIBits(
+        memDc, 0, 0, static_cast<int>(info.width), static_cast<int>(info.height), 0, 0,
+        static_cast<int>(info.width), static_cast<int>(info.height),
+        data.data() + info.pixelOffset, reinterpret_cast<const BITMAPINFO *>(data.data()),
+        DIB_RGB_COLORS, SRCCOPY);
+    GdiFlush();
+
+    bool ok = false;
+    if (drawn != 0 && drawn != GDI_ERROR)
+    {
+        BYTE *dst = static_cast<BYTE *>(rawBits);
+        const size_t totalPixels = static_cast<size_t>(info.width) * info.height;
+        const bool inspectSourceAlpha =
+            (info.bitCount == 32 &&
+             (info.compression == BI_RGB ||
+              (info.compression == BI_BITFIELDS && info.hasAlphaMask))) ||
+            (info.bitCount == 16 && info.compression == BI_BITFIELDS && info.hasAlphaMask);
+
+        if (!inspectSourceAlpha)
+        {
+            for (size_t i = 0; i < totalPixels; ++i)
+                dst[i * 4 + 3] = 255;
+        }
+        else
+        {
+            const DWORD alphaMask =
+                (info.compression == BI_BITFIELDS) ? info.alphaMask : 0xFF000000u;
+            const BYTE *srcBase = data.data() + info.pixelOffset;
+            const size_t srcBppBytes = info.bitCount / 8;
+            const size_t srcStride = ((static_cast<size_t>(info.width) * info.bitCount + 31) / 32) * 4;
+            const size_t dstStride = static_cast<size_t>(info.width) * 4;
+            bool anyNonZero = false;
+            bool anyPartial = false;
+            for (unsigned y = 0; y < info.height; ++y)
+            {
+                const unsigned srcY = info.topDown ? y : (info.height - 1 - y);
+                const BYTE *srcRow = srcBase + static_cast<size_t>(srcY) * srcStride;
+                for (unsigned x = 0; x < info.width; ++x)
+                {
+                    DWORD srcPx = 0;
+                    memcpy(&srcPx, srcRow + static_cast<size_t>(x) * srcBppBytes, srcBppBytes);
+                    const BYTE a = extractChannel8(srcPx, alphaMask);
+                    if (a != 0)
+                        anyNonZero = true;
+                    if (a < 255)
+                        anyPartial = true;
+                    if (anyNonZero && anyPartial)
+                        break;
+                }
+                if (anyNonZero && anyPartial)
+                    break;
+            }
+            if (!anyNonZero)
+            {
+                for (size_t i = 0; i < totalPixels; ++i)
+                    dst[i * 4 + 3] = 255;
+            }
+            else
+            {
+                outHasAlpha = anyPartial;
+                for (unsigned y = 0; y < info.height; ++y)
+                {
+                    const unsigned srcY = info.topDown ? y : (info.height - 1 - y);
+                    const BYTE *srcRow = srcBase + static_cast<size_t>(srcY) * srcStride;
+                    BYTE *dstRow = dst + static_cast<size_t>(y) * dstStride;
+                    for (unsigned x = 0; x < info.width; ++x)
+                    {
+                        DWORD srcPx = 0;
+                        memcpy(&srcPx, srcRow + static_cast<size_t>(x) * srcBppBytes, srcBppBytes);
+                        const BYTE a = extractChannel8(srcPx, alphaMask);
+                        BYTE *px = dstRow + static_cast<size_t>(x) * 4;
+                        px[0] = static_cast<BYTE>((px[0] * a + 127) / 255);
+                        px[1] = static_cast<BYTE>((px[1] * a + 127) / 255);
+                        px[2] = static_cast<BYTE>((px[2] * a + 127) / 255);
+                        px[3] = a;
+                    }
+                }
+            }
+        }
+
+        const UINT byteSize = static_cast<UINT>(totalPixels * 4);
+        if (SUCCEEDED(factory->CreateBitmapFromMemory(
+                info.width, info.height, GUID_WICPixelFormat32bppPBGRA, info.width * 4, byteSize,
+                dst, outBitmap.GetAddressOf())))
+        {
+            outW = info.width;
+            outH = info.height;
+            ok = true;
+        }
+    }
+
+    SelectObject(memDc, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDc);
+    if (screenDc)
+        ReleaseDC(nullptr, screenDc);
+    return ok;
+}
+
+bool ensureScaledBitmap(int destW, int destH)
+{
+    if (!previewBitmap || destW <= 0 || destH <= 0)
+        return false;
+    if (scaledBitmap && scaledW == destW && scaledH == destH)
+        return true;
+    clearScaledBitmap();
+    IWICImagingFactory *factory = ensureWicFactory();
+    if (!factory)
+        return false;
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf())))
+        return false;
+    if (FAILED(scaler->Initialize(previewBitmap.Get(), static_cast<UINT>(destW),
+                                  static_cast<UINT>(destH), WICBitmapInterpolationModeFant)))
+        return false;
+
+    HDC screenDc = GetDC(nullptr);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = destW;
+    bmi.bmiHeader.biHeight = -destH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (screenDc)
+        ReleaseDC(nullptr, screenDc);
+    if (!dib || !bits)
+    {
+        if (dib)
+            DeleteObject(dib);
+        return false;
+    }
+    const UINT stride = static_cast<UINT>(destW) * 4;
+    const UINT totalBytes = stride * static_cast<UINT>(destH);
+    if (FAILED(scaler->CopyPixels(nullptr, stride, totalBytes, static_cast<BYTE *>(bits))))
+    {
+        DeleteObject(dib);
+        return false;
+    }
+    scaledBitmap = dib;
+    scaledW = destW;
+    scaledH = destH;
+    return true;
+}
+
+void drawCheckerboard(HDC hdc, const RECT &rect, int cellSize)
+{
+    cellSize = std::max(4, cellSize);
+    const COLORREF bg = GetSysColor(COLOR_WINDOW);
+    const int luma = (GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114) / 1000;
+    const DWORD c1 = luma >= 128 ? 0x00FFFFFFu : 0x002E2E2Eu;
+    const DWORD c2 = luma >= 128 ? 0x00E6E6E6u : 0x00404040u;
+    const int patSize = cellSize * 2;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = patSize;
+    bmi.bmiHeader.biHeight = -patSize;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP patBmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (patBmp && bits)
+    {
+        auto *px = static_cast<DWORD *>(bits);
+        for (int y = 0; y < patSize; ++y)
+        {
+            const bool rowOdd = y >= cellSize;
+            for (int x = 0; x < patSize; ++x)
+                px[y * patSize + x] = (rowOdd != (x >= cellSize)) ? c2 : c1;
+        }
+        HBRUSH brush = CreatePatternBrush(patBmp);
+        if (brush)
+        {
+            POINT oldOrg{};
+            SetBrushOrgEx(hdc, rect.left, rect.top, &oldOrg);
+            FillRect(hdc, &rect, brush);
+            SetBrushOrgEx(hdc, oldOrg.x, oldOrg.y, nullptr);
+            DeleteObject(brush);
+        }
+        DeleteObject(patBmp);
+        return;
+    }
+    if (patBmp)
+        DeleteObject(patBmp);
+}
+
+LRESULT CALLBACK imagePreviewProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SIZE:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+        HDC paintDc = BeginPaint(h, &ps);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        const int cw = std::max(0L, rc.right - rc.left);
+        const int ch = std::max(0L, rc.bottom - rc.top);
+        if (cw > 0 && ch > 0)
+        {
+            HDC backDc = CreateCompatibleDC(paintDc);
+            HBITMAP backBmp = CreateCompatibleBitmap(paintDc, cw, ch);
+            HGDIOBJ oldBack = backDc ? SelectObject(backDc, backBmp) : nullptr;
+            HDC targetDc = (backDc && backBmp) ? backDc : paintDc;
+
+            FillRect(targetDc, &rc, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+            const int dpi = GetDeviceCaps(paintDc, LOGPIXELSX);
+            const int pad = MulDiv(4, dpi > 0 ? dpi : 96, 96);
+
+            bool drewImage = false;
+            bool tooSmall = false;
+            if (!previewFailed && previewBitmap)
+            {
+                const RECT dest = fitImageRect(cw, ch, previewImgW, previewImgH, pad);
+                const int destW = dest.right - dest.left;
+                const int destH = dest.bottom - dest.top;
+                if (destW <= 0 || destH <= 0)
+                {
+                    tooSmall = true;
+                }
+                else if (ensureScaledBitmap(destW, destH))
+                {
+                    if (previewHasAlpha)
+                        drawCheckerboard(targetDc, dest, MulDiv(8, dpi > 0 ? dpi : 96, 96));
+                    HDC srcDc = CreateCompatibleDC(targetDc);
+                    if (srcDc)
+                    {
+                        HGDIOBJ oldSrc = SelectObject(srcDc, scaledBitmap);
+                        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                        AlphaBlend(targetDc, dest.left, dest.top, destW, destH, srcDc, 0, 0, destW,
+                                   destH, bf);
+                        SelectObject(srcDc, oldSrc);
+                        DeleteDC(srcDc);
+                        drewImage = true;
+                    }
+                }
+            }
+            if (!drewImage && !tooSmall)
+            {
+                RECT textRect = rc;
+                InflateRect(&textRect, -pad, -pad);
+                if (textRect.right > textRect.left && textRect.bottom > textRect.top)
+                {
+                    std::wstring message = L"Preview unavailable";
+                    if (previewItem && !previewItem->label.empty())
+                        message += L"\r\n" + previewItem->label;
+                    HGDIOBJ oldFont = uiFont ? SelectObject(targetDc, uiFont) : nullptr;
+                    SetBkMode(targetDc, TRANSPARENT);
+                    SetTextColor(targetDc, GetSysColor(COLOR_GRAYTEXT));
+                    DrawTextW(targetDc, message.c_str(), -1, &textRect,
+                              DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+                    if (oldFont)
+                        SelectObject(targetDc, oldFont);
+                }
+            }
+
+            if (targetDc == backDc)
+            {
+                BitBlt(paintDc, 0, 0, cw, ch, backDc, 0, 0, SRCCOPY);
+                SelectObject(backDc, oldBack);
+            }
+            if (backBmp)
+                DeleteObject(backBmp);
+            if (backDc)
+                DeleteDC(backDc);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    default:
+        return DefWindowProcW(h, m, w, l);
+    }
+}
+
+void registerImagePreviewClass(HINSTANCE instance)
+{
+    WNDCLASSEXW existing{sizeof(existing)};
+    if (GetClassInfoExW(instance, L"MultiPasteImagePreview", &existing))
+        return;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = imagePreviewProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"MultiPasteImagePreview";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&wc);
+}
+
+void hidePopup()
+{
+    ShowWindow(window, SW_HIDE);
+    clearImagePreview();
+}
 std::wstring normalizeNewlines(const std::wstring &text, size_t maxChars = 16384)
 {
     std::wstring out;
@@ -137,10 +859,43 @@ void updatePreview()
     LRESULT n = SendMessageW(listBox, LB_GETCURSEL, 0, 0);
     if (n < 0 || static_cast<size_t>(n) >= visible.size())
     {
+        clearImagePreview();
+        if (imagePreview)
+            ShowWindow(imagePreview, SW_HIDE);
+        ShowWindow(previewBox, SW_SHOW);
         SetWindowTextW(previewBox, L"");
         return;
     }
-    SetWindowTextW(previewBox, normalizeNewlines(visible[n]->label).c_str());
+    const Item &item = visible[n];
+    if (item->format == CF_UNICODETEXT)
+    {
+        clearImagePreview();
+        if (imagePreview)
+            ShowWindow(imagePreview, SW_HIDE);
+        ShowWindow(previewBox, SW_SHOW);
+        SetWindowTextW(previewBox, normalizeNewlines(item->label).c_str());
+        return;
+    }
+    if (previewItem != item)
+    {
+        clearImagePreview();
+        previewItem = item;
+        bool decoded = false;
+        if (item->format == pngFormat)
+            decoded =
+                decodePngToWic(item->data, previewBitmap, previewImgW, previewImgH, previewHasAlpha);
+        else if (item->format == CF_DIB || item->format == CF_DIBV5)
+            decoded =
+                decodeDibToWic(item->data, previewBitmap, previewImgW, previewImgH, previewHasAlpha);
+        previewFailed = !decoded;
+    }
+    ShowWindow(previewBox, SW_HIDE);
+    SetWindowTextW(previewBox, L"");
+    if (imagePreview)
+    {
+        ShowWindow(imagePreview, SW_SHOW);
+        InvalidateRect(imagePreview, nullptr, FALSE);
+    }
 }
 void layoutControls(int clientW, int clientH)
 {
@@ -150,9 +905,12 @@ void layoutControls(int clientW, int clientH)
     const int availH = std::max(0, clientH - pad * 2 - searchHeight - gap * 2);
     const int listH = std::max(60, availH * 55 / 100);
     const int previewH = std::max(0, availH - listH);
+    const int previewY = pad + searchHeight + gap + listH + gap;
     MoveWindow(searchBox, pad, pad, width, searchHeight, TRUE);
     MoveWindow(listBox, pad, pad + searchHeight + gap, width, listH, TRUE);
-    MoveWindow(previewBox, pad, pad + searchHeight + gap + listH + gap, width, previewH, TRUE);
+    MoveWindow(previewBox, pad, previewY, width, previewH, TRUE);
+    if (imagePreview)
+        MoveWindow(imagePreview, pad, previewY, width, previewH, TRUE);
 }
 void refresh()
 {
@@ -310,7 +1068,7 @@ void paste()
     }
     ownSequence = GetClipboardSequenceNumber();
     CloseClipboard();
-    ShowWindow(window, SW_HIDE);
+    hidePopup();
     if (IsWindow(previous) && SetForegroundWindow(previous))
     {
         pendingPaste = true;
@@ -351,6 +1109,10 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
                                      WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
                                          ES_READONLY | ES_AUTOVSCROLL,
                                      8, 204 + searchHeight, 448, 120, h, (HMENU)3, nullptr, nullptr);
+        HINSTANCE inst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(h, GWLP_HINSTANCE));
+        registerImagePreviewClass(inst);
+        imagePreview = CreateWindowExW(WS_EX_CLIENTEDGE, L"MultiPasteImagePreview", L"", WS_CHILD,
+                                       8, 204 + searchHeight, 448, 120, h, (HMENU)4, inst, nullptr);
         for (HWND ctrl : {searchBox, listBox, previewBox})
             SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
         SendMessageW(previewBox, EM_SETLIMITTEXT, 0, 0);
@@ -401,7 +1163,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         break;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE)
-            ShowWindow(h, SW_HIDE);
+            hidePopup();
         break;
     case Tray:
         if (l == WM_LBUTTONUP)
@@ -431,9 +1193,13 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         break;
     case WM_CLOSE:
-        ShowWindow(h, SW_HIDE);
+        hidePopup();
         return 0;
     case WM_DESTROY:
+        clearImagePreview();
+        wicFactory.Reset();
+        imagePreview = nullptr;
+        previewBox = nullptr;
         if (ownsUiFont && uiFont)
         {
             DeleteObject(uiFont);
@@ -487,7 +1253,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         {
             if (msg.wParam == VK_ESCAPE)
             {
-                ShowWindow(window, SW_HIDE);
+                hidePopup();
                 continue;
             }
             if (msg.wParam == VK_RETURN)
@@ -512,5 +1278,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         DispatchMessageW(&msg);
     }
     CloseHandle(mutex);
+    shutdownCom();
     return 0;
 }

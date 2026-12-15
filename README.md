@@ -21,6 +21,8 @@ Unicode text is retained in full. Image entries show the source program's execut
 
 Search matches the displayed text, including image source names. Unavailable source names or dimensions are marked unknown. Recopying an identical image moves it to the top and updates its source metadata. The open popup keeps a stable snapshot so incoming copies cannot change the content of a displayed entry.
 
+Selecting a text entry displays its normalized text in the bottom preview pane; selecting an image entry renders a scaled visual preview preserving aspect ratio without upscaling smaller images, compositing transparent pixels over a subtle checkerboard (or showing a fallback message if an image cannot be decoded).
+
 Images support Windows DIBV5, DIB, and registered PNG clipboard formats. Capture tries them in that order, skipping representations that cannot be retrieved, locked, or retained within the size limit. For example, a 4K bitmap exceeding 16 MiB can still be captured as PNG when the source application offers a smaller PNG representation. Unicode text is the last fallback if no image representation can be captured. If none of the offered formats can be retained, history is unchanged.
 
 Pasting restores the retained representation as image data. MultiPaste does not convert formats, save images to disk, or capture copied files as image entries. The destination app must support the retained clipboard format. Elevated applications may require manual **Ctrl+V** after selecting an entry.
@@ -49,8 +51,8 @@ Executable: `build/MultiPaste.exe`. The C/C++ runtime is linked statically. Exit
 From the same developer shell, after building:
 
 ```powershell
-cl /nologo /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib gdi32.lib
+cl /nologo /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib gdi32.lib ole32.lib windowscodecs.lib msimg32.lib
 build\history_tests.exe
 ```
 
-The checks use a simulated clipboard and do not modify your clipboard. They cover text and image payload capture, pixel dimensions, duplicates, stable snapshots, repeated lock retries, self-update suppression, memory limits, and fallback between offered formats (including oversized 4K bitmaps with a smaller PNG). Actual pasting into other applications requires an interactive check.
+The checks use a simulated clipboard and do not modify your clipboard. They cover text and image payload capture, pixel dimensions, duplicates, stable snapshots, repeated lock retries, self-update suppression, memory limits, fallback between offered formats (including oversized 4K bitmaps with a smaller PNG), PNG/DIB/DIBV5 image decoding (including alpha handling, top-down/bottom-up orientation, palettes, RLE bounds, and malformed header rejection), aspect-ratio fitting, and preview pane toggling/rendering. Actual pasting and visual appearance across apps require an interactive check.
