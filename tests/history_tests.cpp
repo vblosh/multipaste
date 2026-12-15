@@ -2,14 +2,98 @@
 #include <shellapi.h>
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
 #include <map>
+#include <string>
 #include <vector>
 
 static std::map<UINT, HGLOBAL> payloads;
 static std::vector<UINT> requested;
 static DWORD sequence = 1;
 static bool locked = false, retry = false;
+static bool failGetMonitorInfo = false, failWorkAreaSpi = false;
+static BOOL WINAPI testGetMonitorInfoW(HMONITOR mon, LPMONITORINFO lpmi)
+{
+    if (failGetMonitorInfo)
+        return FALSE;
+    return ::GetMonitorInfoW(mon, lpmi);
+}
+static BOOL WINAPI testSystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam,
+                                             UINT fWinIni)
+{
+    if (failWorkAreaSpi && uiAction == SPI_GETWORKAREA)
+        return FALSE;
+    return ::SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni);
+}
+static std::map<std::wstring, std::map<std::wstring, std::pair<DWORD, std::vector<BYTE>>>> regStore;
+static std::map<HKEY, std::wstring> openRegKeys;
+static uintptr_t nextRegHandle = 0x1000;
+static LSTATUS WINAPI testRegOpenKeyExW(HKEY root, LPCWSTR subkey, DWORD, REGSAM, PHKEY out)
+{
+    if (root != HKEY_CURRENT_USER || !subkey || !out)
+        return ERROR_INVALID_PARAMETER;
+    if (regStore.count(subkey) == 0)
+        return ERROR_FILE_NOT_FOUND;
+    HKEY handle = reinterpret_cast<HKEY>(nextRegHandle++);
+    openRegKeys[handle] = subkey;
+    *out = handle;
+    return ERROR_SUCCESS;
+}
+static LSTATUS WINAPI testRegCreateKeyExW(HKEY root, LPCWSTR subkey, DWORD, LPWSTR, DWORD, REGSAM,
+                                          const LPSECURITY_ATTRIBUTES, PHKEY out, LPDWORD)
+{
+    if (root != HKEY_CURRENT_USER || !subkey || !out)
+        return ERROR_INVALID_PARAMETER;
+    regStore[subkey];
+    HKEY handle = reinterpret_cast<HKEY>(nextRegHandle++);
+    openRegKeys[handle] = subkey;
+    *out = handle;
+    return ERROR_SUCCESS;
+}
+static LSTATUS WINAPI testRegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD, LPDWORD type,
+                                           LPBYTE data, LPDWORD cbData)
+{
+    auto keyIt = openRegKeys.find(key);
+    if (keyIt == openRegKeys.end())
+        return ERROR_INVALID_HANDLE;
+    const auto &vals = regStore[keyIt->second];
+    auto valIt = vals.find(name ? name : L"");
+    if (valIt == vals.end())
+        return ERROR_FILE_NOT_FOUND;
+    if (type)
+        *type = valIt->second.first;
+    const DWORD needed = static_cast<DWORD>(valIt->second.second.size());
+    if (data && cbData)
+    {
+        if (*cbData < needed)
+        {
+            *cbData = needed;
+            return ERROR_MORE_DATA;
+        }
+        if (needed > 0)
+            memcpy(data, valIt->second.second.data(), needed);
+    }
+    if (cbData)
+        *cbData = needed;
+    return ERROR_SUCCESS;
+}
+static LSTATUS WINAPI testRegSetValueExW(HKEY key, LPCWSTR name, DWORD, DWORD type,
+                                         const BYTE *data, DWORD cbData)
+{
+    auto keyIt = openRegKeys.find(key);
+    if (keyIt == openRegKeys.end())
+        return ERROR_INVALID_HANDLE;
+    std::vector<BYTE> bytes;
+    if (data && cbData > 0)
+        bytes.assign(data, data + cbData);
+    regStore[keyIt->second][name ? name : L""] = std::make_pair(type, std::move(bytes));
+    return ERROR_SUCCESS;
+}
+static LSTATUS WINAPI testRegCloseKey(HKEY key)
+{
+    return openRegKeys.erase(key) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
 static BOOL WINAPI testOpen(HWND)
 {
     return !locked;
@@ -50,6 +134,13 @@ static BOOL WINAPI testKill(HWND, UINT_PTR id)
 #define GetClipboardSequenceNumber testSequence
 #define SetTimer testTimer
 #define KillTimer testKill
+#define RegOpenKeyExW testRegOpenKeyExW
+#define RegCreateKeyExW testRegCreateKeyExW
+#define RegQueryValueExW testRegQueryValueExW
+#define RegSetValueExW testRegSetValueExW
+#define RegCloseKey testRegCloseKey
+#define GetMonitorInfoW testGetMonitorInfoW
+#define SystemParametersInfoW testSystemParametersInfoW
 #include "../main.cpp"
 
 static void clearPayloads()
@@ -82,6 +173,7 @@ static void copyPayload(UINT format, const void *data, size_t size)
 }
 int main()
 {
+    settingsRegistrySubkey = nullptr;
     pngFormat = 0xC001;
     const wchar_t text[] = L"Unicode text \u03a9";
     copyPayload(CF_UNICODETEXT, text, sizeof(text));
@@ -579,10 +671,190 @@ int main()
         ShowWindow(window, SW_HIDE);
     }
 
+    // Window bounds clamping, min track size, show/hide retention, and Registry persistence.
+    {
+        const RECT leftMonitor{-1920, 0, 0, 1080};
+        const WindowBounds neg = clampWindowBounds(-1500, 100, 600, 400, leftMonitor);
+        assert(neg.valid && neg.x == -1500 && neg.y == 100 && neg.width == 600 &&
+               neg.height == 400);
+
+        const RECT primary{0, 0, 1920, 1040};
+        const WindowBounds clampedOffscreen = clampWindowBounds(3000, 2000, 500, 400, primary);
+        assert(clampedOffscreen.valid && clampedOffscreen.x == 1420 &&
+               clampedOffscreen.y == 640 && clampedOffscreen.width == 500 &&
+               clampedOffscreen.height == 400);
+
+        const WindowBounds clampedMin = clampWindowBounds(10, 20, 50, 50, primary);
+        assert(clampedMin.width == MinWindowWidth && clampedMin.height == minWindowHeight());
+
+        const RECT smallWork{0, 0, 800, 600};
+        const WindowBounds clampedMax = clampWindowBounds(-50, -50, 1200, 900, smallWork);
+        assert(clampedMax.x == 0 && clampedMax.y == 0 && clampedMax.width == 800 &&
+               clampedMax.height == 600);
+
+        // Extreme coordinates must saturate without signed overflow.
+        const WindowBounds extreme{INT_MAX, INT_MAX, 480, 380, true};
+        const RECT extremeRc = makeMonitorQueryRect(extreme);
+        assert(extremeRc.left == LONG_MAX && extremeRc.right == LONG_MAX &&
+               extremeRc.top == LONG_MAX && extremeRc.bottom == LONG_MAX);
+        const WindowBounds clampedExtreme =
+            clampWindowBounds(INT_MAX, INT_MIN, INT_MAX, INT_MAX, primary);
+        assert(clampedExtreme.x == 0 && clampedExtreme.y == 0 && clampedExtreme.width == 1920 &&
+               clampedExtreme.height == 1040);
+
+        MINMAXINFO mmi{};
+        SendMessageW(window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&mmi));
+        assert(mmi.ptMinTrackSize.x == MinWindowWidth &&
+               mmi.ptMinTrackSize.y == minWindowHeight());
+
+        windowBounds = WindowBounds{};
+        persistedBounds = WindowBounds{};
+        show();
+        assert(IsWindowVisible(window));
+        assert(windowBounds.valid);
+
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mi);
+        const int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+        const int workH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+        const int customX = static_cast<int>(mi.rcWork.left) + std::min(24, std::max(0, workW / 10));
+        const int customY = static_cast<int>(mi.rcWork.top) + std::min(32, std::max(0, workH / 10));
+        const int customW = std::max(MinWindowWidth, std::min(620, workW - 40));
+        const int customH = std::max(minWindowHeight(), std::min(460, workH - 50));
+        SetWindowPos(window, nullptr, customX, customY, customW, customH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(window, WM_EXITSIZEMOVE, 0, 0);
+        assert(windowBounds.x == customX && windowBounds.y == customY &&
+               windowBounds.width == customW && windowBounds.height == customH);
+
+        hidePopup();
+        assert(!IsWindowVisible(window));
+        assert(windowBounds.x == customX && windowBounds.y == customY &&
+               windowBounds.width == customW && windowBounds.height == customH);
+
+        show();
+        RECT reopenedRc{};
+        GetWindowRect(window, &reopenedRc);
+        assert(reopenedRc.left == customX && reopenedRc.top == customY &&
+               (reopenedRc.right - reopenedRc.left) == customW &&
+               (reopenedRc.bottom - reopenedRc.top) == customH);
+
+        // Calling show() while already visible must preserve moves/resizes made without WM_EXITSIZEMOVE.
+        const int shiftedX = std::min(customX + 12, static_cast<int>(mi.rcWork.right) - customW);
+        const int shiftedY = std::min(customY + 12, static_cast<int>(mi.rcWork.bottom) - customH);
+        SetWindowPos(window, nullptr, shiftedX, shiftedY, customW, customH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        show();
+        GetWindowRect(window, &reopenedRc);
+        assert(reopenedRc.left == shiftedX && reopenedRc.top == shiftedY &&
+               windowBounds.x == shiftedX && windowBounds.y == shiftedY);
+
+        // Monitor lookup failures must fall back to SPI_GETWORKAREA and never collapse to 1x1.
+        failGetMonitorInfo = true;
+        show();
+        assert(windowBounds.width == customW && windowBounds.height == customH);
+        hidePopup();
+
+        failWorkAreaSpi = true;
+        const WindowBounds beforeTotalFailure{shiftedX, shiftedY, customW, customH, true};
+        windowBounds = beforeTotalFailure;
+        show();
+        assert(windowBounds == beforeTotalFailure);
+        hidePopup();
+
+        windowBounds = WindowBounds{};
+        show();
+        assert(windowBounds.valid && windowBounds.width == DefaultWindowWidth &&
+               windowBounds.height == DefaultWindowHeight);
+        failWorkAreaSpi = false;
+        failGetMonitorInfo = false;
+        hidePopup();
+
+        const wchar_t *testSubkey = L"Software\\MultiPaste_UnitTest_Bounds";
+        regStore.clear();
+        WindowBounds loaded{};
+        assert(!loadWindowBounds(HKEY_CURRENT_USER, testSubkey, loaded) && !loaded.valid);
+
+        const WindowBounds toSave{-1200, 150, 640, 480, true};
+        assert(saveWindowBounds(HKEY_CURRENT_USER, testSubkey, toSave));
+        assert(loadWindowBounds(HKEY_CURRENT_USER, testSubkey, loaded) && loaded == toSave);
+
+        // Zero width must be rejected as invalid.
+        HKEY testKey = nullptr;
+        assert(RegOpenKeyExW(HKEY_CURRENT_USER, testSubkey, 0, KEY_WRITE, &testKey) ==
+               ERROR_SUCCESS);
+        assert(writeRegistryInt32(testKey, L"WindowWidth", 0));
+        RegCloseKey(testKey);
+        assert(!loadWindowBounds(HKEY_CURRENT_USER, testSubkey, loaded) && !loaded.valid);
+
+        // Wrong registry type with exact 4-byte size must fail the REG_DWORD type check.
+        assert(RegOpenKeyExW(HKEY_CURRENT_USER, testSubkey, 0, KEY_WRITE, &testKey) ==
+               ERROR_SUCCESS);
+        assert(writeRegistryInt32(testKey, L"WindowWidth", 640));
+        const wchar_t badStr4[2] = L"6";
+        static_assert(sizeof(badStr4) == sizeof(DWORD), "4-byte REG_SZ value");
+        assert(RegSetValueExW(testKey, L"WindowHeight", 0, REG_SZ,
+                              reinterpret_cast<const BYTE *>(badStr4), sizeof(badStr4)) ==
+               ERROR_SUCCESS);
+        RegCloseKey(testKey);
+        assert(!loadWindowBounds(HKEY_CURRENT_USER, testSubkey, loaded) && !loaded.valid);
+
+        // Oversized non-DWORD value (ERROR_MORE_DATA) must also be rejected.
+        assert(RegOpenKeyExW(HKEY_CURRENT_USER, testSubkey, 0, KEY_WRITE, &testKey) ==
+               ERROR_SUCCESS);
+        const wchar_t badStr8[] = L"640";
+        assert(RegSetValueExW(testKey, L"WindowHeight", 0, REG_SZ,
+                              reinterpret_cast<const BYTE *>(badStr8), sizeof(badStr8)) ==
+               ERROR_SUCCESS);
+        RegCloseKey(testKey);
+        assert(!loadWindowBounds(HKEY_CURRENT_USER, testSubkey, loaded) && !loaded.valid);
+
+        // End-to-end persistWindowBoundsIfChanged and reload into fresh WindowBounds.
+        settingsRegistrySubkey = testSubkey;
+        windowBounds = toSave;
+        persistedBounds = WindowBounds{};
+        persistWindowBoundsIfChanged();
+        assert(persistedBounds == toSave);
+        WindowBounds reloaded{};
+        assert(loadWindowBounds(HKEY_CURRENT_USER, testSubkey, reloaded) && reloaded == toSave);
+        settingsRegistrySubkey = nullptr;
+        regStore.clear();
+        assert(openRegKeys.empty());
+    }
+
     DestroyWindow(window);
+
+    // Simulated restart: creating a hidden window directly at saved larger bounds must lay out
+    // child controls to match the restored client area without waiting for a size-change WM_SIZE.
+    {
+        windowBounds = WindowBounds{0, 0, 700, 560, true};
+        clampSavedWindowBounds(true);
+        window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"MultiPasteRestartTest",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME, windowBounds.x,
+                                 windowBounds.y, windowBounds.width, windowBounds.height, nullptr,
+                                 nullptr, wc.hInstance, nullptr);
+        assert(window && searchBox && listBox && previewBox && imagePreview);
+        show();
+        RECT clientRc{}, searchRc{}, listRc{}, previewRc{}, imgRc{};
+        GetClientRect(window, &clientRc);
+        GetWindowRect(searchBox, &searchRc);
+        GetWindowRect(listBox, &listRc);
+        GetWindowRect(previewBox, &previewRc);
+        GetWindowRect(imagePreview, &imgRc);
+        const int expectedCtrlW = std::max(0, static_cast<int>(clientRc.right - clientRc.left) - 16);
+        assert((searchRc.right - searchRc.left) == expectedCtrlW && expectedCtrlW > 448);
+        assert((listRc.right - listRc.left) == expectedCtrlW);
+        assert((previewRc.right - previewRc.left) == expectedCtrlW);
+        assert((imgRc.right - imgRc.left) == expectedCtrlW);
+        assert((imgRc.bottom - imgRc.top) > 120);
+        hidePopup();
+        DestroyWindow(window);
+    }
+
     shutdownCom();
     clearPayloads();
 
     std::cout << "Capture, image round-trip payload, deduplication, snapshots, retries, limits, "
-                 "format fallbacks, Unicode preview, and image preview passed\n";
+                 "format fallbacks, Unicode preview, image preview, and window bounds persistence "
+                 "passed\n";
 }

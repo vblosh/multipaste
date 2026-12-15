@@ -34,6 +34,7 @@ Pasting restores the retained representation as image data. MultiPaste does not 
 - Size labels use **KiB** (1,024 bytes) rounded up; bitmap and compressed PNG sizes can differ substantially.
 - An open popup snapshot can temporarily retain up to another **32 MiB**.
 - History stays in memory only. Clearing history or exiting discards retained entries; it does not clear the Windows clipboard.
+- Main window size and position are remembered in `HKEY_CURRENT_USER\Software\MultiPaste` and clamped to the nearest active monitor work area.
 
 ## Build
 
@@ -51,8 +52,8 @@ Executable: `build/MultiPaste.exe`. The C/C++ runtime is linked statically. Exit
 From the same developer shell, after building:
 
 ```powershell
-cl /nologo /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib gdi32.lib ole32.lib windowscodecs.lib msimg32.lib
+cl /nologo /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN tests/history_tests.cpp /Febuild/history_tests.exe /Fobuild/history_tests.obj /link /SUBSYSTEM:CONSOLE user32.lib shell32.lib gdi32.lib ole32.lib windowscodecs.lib msimg32.lib advapi32.lib
 build\history_tests.exe
 ```
 
-The checks use a simulated clipboard and do not modify your clipboard. They cover text and image payload capture, pixel dimensions, duplicates, stable snapshots, repeated lock retries, self-update suppression, memory limits, fallback between offered formats (including oversized 4K bitmaps with a smaller PNG), PNG/DIB/DIBV5 image decoding (including alpha handling, top-down/bottom-up orientation, palettes, RLE bounds, and malformed header rejection), aspect-ratio fitting, and preview pane toggling/rendering. Actual pasting and visual appearance across apps require an interactive check.
+The checks use a simulated clipboard and simulated Registry and do not modify your clipboard or Windows Registry. They cover text and image payload capture, pixel dimensions, duplicates, stable snapshots, repeated lock retries, self-update suppression, memory limits, fallback between offered formats (including oversized 4K bitmaps with a smaller PNG), PNG/DIB/DIBV5 image decoding (including alpha handling, top-down/bottom-up orientation, palettes, RLE bounds, and malformed header rejection), aspect-ratio fitting, preview pane toggling/rendering, and main window bounds clamping, fallback, and Registry persistence. Actual pasting and visual appearance across apps require an interactive check.

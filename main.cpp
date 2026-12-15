@@ -11,10 +11,34 @@
 #include <cstring>
 
 constexpr UINT Tray = WM_APP + 1;
+constexpr int DefaultWindowWidth = 480;
+constexpr int DefaultWindowHeight = 380;
+constexpr int MinWindowWidth = 280;
+constexpr int MinWindowHeight = 220;
+
+struct WindowBounds
+{
+    int x = 0;
+    int y = 0;
+    int width = DefaultWindowWidth;
+    int height = DefaultWindowHeight;
+    bool valid = false;
+
+    bool operator==(const WindowBounds &other) const
+    {
+        return valid == other.valid && x == other.x && y == other.y && width == other.width &&
+               height == other.height;
+    }
+    bool operator!=(const WindowBounds &other) const { return !(*this == other); }
+};
+
 HWND window, searchBox, listBox, previewBox, imagePreview, previous;
 HFONT uiFont = nullptr;
 bool ownsUiFont = false;
 int searchHeight = 26;
+WindowBounds windowBounds{};
+WindowBounds persistedBounds{};
+const wchar_t *settingsRegistrySubkey = L"Software\\MultiPaste";
 
 template <typename T> class ComPtr
 {
@@ -819,8 +843,175 @@ void registerImagePreviewClass(HINSTANCE instance)
     RegisterClassW(&wc);
 }
 
+int minWindowHeight()
+{
+    return std::max(MinWindowHeight, searchHeight + 140);
+}
+
+WindowBounds clampWindowBounds(int x, int y, int width, int height, const RECT &workArea)
+{
+    const int64_t workW64 =
+        std::max<int64_t>(1, static_cast<int64_t>(workArea.right) - workArea.left);
+    const int64_t workH64 =
+        std::max<int64_t>(1, static_cast<int64_t>(workArea.bottom) - workArea.top);
+    const int workW = static_cast<int>(std::min<int64_t>(workW64, INT_MAX));
+    const int workH = static_cast<int>(std::min<int64_t>(workH64, INT_MAX));
+    const int minW = std::min(MinWindowWidth, workW);
+    const int minH = std::min(minWindowHeight(), workH);
+    WindowBounds result{};
+    result.width = std::clamp(width, minW, workW);
+    result.height = std::clamp(height, minH, workH);
+    const int64_t maxX =
+        std::max<int64_t>(workArea.left, static_cast<int64_t>(workArea.right) - result.width);
+    const int64_t maxY =
+        std::max<int64_t>(workArea.top, static_cast<int64_t>(workArea.bottom) - result.height);
+    result.x = static_cast<int>(std::clamp<int64_t>(x, workArea.left, maxX));
+    result.y = static_cast<int>(std::clamp<int64_t>(y, workArea.top, maxY));
+    result.valid = true;
+    return result;
+}
+
+RECT makeMonitorQueryRect(const WindowBounds &bounds)
+{
+    const int64_t left = bounds.x;
+    const int64_t top = bounds.y;
+    const int64_t right = std::clamp<int64_t>(left + bounds.width, LONG_MIN, LONG_MAX);
+    const int64_t bottom = std::clamp<int64_t>(top + bounds.height, LONG_MIN, LONG_MAX);
+    return RECT{static_cast<LONG>(std::clamp<int64_t>(left, LONG_MIN, LONG_MAX)),
+                static_cast<LONG>(std::clamp<int64_t>(top, LONG_MIN, LONG_MAX)),
+                static_cast<LONG>(right), static_cast<LONG>(bottom)};
+}
+
+bool resolveMonitorWorkArea(HMONITOR monitor, RECT &workArea)
+{
+    if (monitor)
+    {
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(monitor, &mi) && mi.rcWork.right > mi.rcWork.left &&
+            mi.rcWork.bottom > mi.rcWork.top)
+        {
+            workArea = mi.rcWork;
+            return true;
+        }
+    }
+    RECT fallback{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &fallback, 0) &&
+        fallback.right > fallback.left && fallback.bottom > fallback.top)
+    {
+        workArea = fallback;
+        return true;
+    }
+    return false;
+}
+
+void clampSavedWindowBounds(bool clampUnresolvedSize)
+{
+    if (!windowBounds.valid)
+        return;
+    const RECT savedRc = makeMonitorQueryRect(windowBounds);
+    RECT workArea{};
+    if (resolveMonitorWorkArea(MonitorFromRect(&savedRc, MONITOR_DEFAULTTONEAREST), workArea))
+    {
+        windowBounds = clampWindowBounds(windowBounds.x, windowBounds.y, windowBounds.width,
+                                         windowBounds.height, workArea);
+    }
+    else if (clampUnresolvedSize)
+    {
+        windowBounds.width = std::clamp(windowBounds.width, MinWindowWidth, 16384);
+        windowBounds.height = std::clamp(windowBounds.height, minWindowHeight(), 16384);
+    }
+}
+
+bool readRegistryInt32(HKEY key, const wchar_t *name, int &out)
+{
+    DWORD type = 0;
+    DWORD raw = 0;
+    DWORD size = sizeof(raw);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE *>(&raw), &size) !=
+            ERROR_SUCCESS ||
+        type != REG_DWORD || size != sizeof(raw))
+        return false;
+    out = static_cast<int>(static_cast<int32_t>(raw));
+    return true;
+}
+
+bool writeRegistryInt32(HKEY key, const wchar_t *name, int value)
+{
+    const DWORD raw = static_cast<DWORD>(static_cast<int32_t>(value));
+    return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&raw),
+                          sizeof(raw)) == ERROR_SUCCESS;
+}
+
+bool loadWindowBounds(HKEY root, const wchar_t *subkey, WindowBounds &out)
+{
+    out = WindowBounds{};
+    if (!subkey || !*subkey)
+        return false;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    int x = 0, y = 0, w = 0, h = 0;
+    const bool ok = readRegistryInt32(key, L"WindowX", x) &&
+                    readRegistryInt32(key, L"WindowY", y) &&
+                    readRegistryInt32(key, L"WindowWidth", w) &&
+                    readRegistryInt32(key, L"WindowHeight", h) && w > 0 && h > 0;
+    RegCloseKey(key);
+    if (!ok)
+        return false;
+    out.x = x;
+    out.y = y;
+    out.width = w;
+    out.height = h;
+    out.valid = true;
+    return true;
+}
+
+bool saveWindowBounds(HKEY root, const wchar_t *subkey, const WindowBounds &bounds)
+{
+    if (!bounds.valid || !subkey || !*subkey || bounds.width <= 0 || bounds.height <= 0)
+        return false;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, subkey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS)
+        return false;
+    const bool ok = writeRegistryInt32(key, L"WindowX", bounds.x) &&
+                    writeRegistryInt32(key, L"WindowY", bounds.y) &&
+                    writeRegistryInt32(key, L"WindowWidth", bounds.width) &&
+                    writeRegistryInt32(key, L"WindowHeight", bounds.height);
+    RegCloseKey(key);
+    return ok;
+}
+
+void captureWindowBounds()
+{
+    if (!IsWindow(window) || !IsWindowVisible(window) || IsIconic(window) || IsZoomed(window))
+        return;
+    RECT rc{};
+    if (!GetWindowRect(window, &rc))
+        return;
+    const int w = static_cast<int>(rc.right - rc.left);
+    const int h = static_cast<int>(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0)
+        return;
+    windowBounds.x = static_cast<int>(rc.left);
+    windowBounds.y = static_cast<int>(rc.top);
+    windowBounds.width = w;
+    windowBounds.height = h;
+    windowBounds.valid = true;
+}
+
+void persistWindowBoundsIfChanged()
+{
+    if (!settingsRegistrySubkey || !windowBounds.valid || windowBounds == persistedBounds)
+        return;
+    if (saveWindowBounds(HKEY_CURRENT_USER, settingsRegistrySubkey, windowBounds))
+        persistedBounds = windowBounds;
+}
+
 void hidePopup()
 {
+    captureWindowBounds();
+    persistWindowBoundsIfChanged();
     ShowWindow(window, SW_HIDE);
     clearImagePreview();
 }
@@ -1023,15 +1214,31 @@ void capture()
 void show()
 {
     previous = GetForegroundWindow();
-    POINT p;
-    GetCursorPos(&p);
-    RECT r;
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
-    r = mi.rcWork;
-    int w = 480, h = 380;
-    SetWindowPos(window, HWND_TOPMOST, std::clamp(p.x, r.left, std::max(r.left, r.right - w)),
-                 std::clamp(p.y, r.top, std::max(r.top, r.bottom - h)), w, h, SWP_SHOWWINDOW);
+    captureWindowBounds();
+    if (windowBounds.valid)
+    {
+        clampSavedWindowBounds(false);
+    }
+    else
+    {
+        POINT p{};
+        GetCursorPos(&p);
+        RECT workArea{};
+        if (resolveMonitorWorkArea(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), workArea))
+        {
+            windowBounds =
+                clampWindowBounds(p.x, p.y, DefaultWindowWidth, DefaultWindowHeight, workArea);
+        }
+        else
+        {
+            windowBounds = WindowBounds{0, 0, DefaultWindowWidth, DefaultWindowHeight, true};
+        }
+    }
+    SetWindowPos(window, HWND_TOPMOST, windowBounds.x, windowBounds.y, windowBounds.width,
+                 windowBounds.height, SWP_SHOWWINDOW);
+    RECT clientRc{};
+    GetClientRect(window, &clientRc);
+    layoutControls(clientRc.right - clientRc.left, clientRc.bottom - clientRc.top);
     SetWindowTextW(searchBox, L"");
     refresh();
     SetForegroundWindow(window);
@@ -1116,10 +1323,27 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         for (HWND ctrl : {searchBox, listBox, previewBox})
             SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
         SendMessageW(previewBox, EM_SETLIMITTEXT, 0, 0);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        layoutControls(rc.right - rc.left, rc.bottom - rc.top);
         break;
+    }
+    case WM_GETMINMAXINFO:
+    {
+        auto *mmi = reinterpret_cast<MINMAXINFO *>(l);
+        if (mmi)
+        {
+            mmi->ptMinTrackSize.x = MinWindowWidth;
+            mmi->ptMinTrackSize.y = minWindowHeight();
+        }
+        return 0;
     }
     case WM_SIZE:
         layoutControls(LOWORD(l), HIWORD(l));
+        break;
+    case WM_EXITSIZEMOVE:
+        captureWindowBounds();
+        persistWindowBoundsIfChanged();
         break;
     case WM_COMMAND:
         if (LOWORD(w) == 1 && HIWORD(w) == EN_CHANGE)
@@ -1195,7 +1419,16 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_CLOSE:
         hidePopup();
         return 0;
+    case WM_ENDSESSION:
+        if (w)
+        {
+            captureWindowBounds();
+            persistWindowBoundsIfChanged();
+        }
+        break;
     case WM_DESTROY:
+        captureWindowBounds();
+        persistWindowBoundsIfChanged();
         clearImagePreview();
         wicFactory.Reset();
         imagePreview = nullptr;
@@ -1231,9 +1464,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
+    if (loadWindowBounds(HKEY_CURRENT_USER, settingsRegistrySubkey, windowBounds))
+    {
+        persistedBounds = windowBounds;
+        clampSavedWindowBounds(true);
+    }
+    const int initX = windowBounds.valid ? windowBounds.x : 0;
+    const int initY = windowBounds.valid ? windowBounds.y : 0;
+    const int initW = windowBounds.valid ? windowBounds.width : DefaultWindowWidth;
+    const int initH = windowBounds.valid ? windowBounds.height : DefaultWindowHeight;
     window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"MultiPaste",
-                             WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME, 0, 0, 480, 380, nullptr,
-                             nullptr, instance, nullptr);
+                             WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME, initX, initY, initW,
+                             initH, nullptr, nullptr, instance, nullptr);
+    if (!window)
+    {
+        CloseHandle(mutex);
+        shutdownCom();
+        return 1;
+    }
     tray.cbSize = sizeof(tray);
     tray.hWnd = window;
     tray.uID = 1;
